@@ -1,0 +1,6 @@
+flask
+requests
+img2pdf
+pillow
+deep-translator
+gunicorn
