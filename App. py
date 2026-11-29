@@ -1,0 +1,121 @@
+import os
+import io
+import requests
+import img2pdf
+from PIL import Image
+from flask import Flask, request
+from deep_translator import GoogleTranslator
+
+app = Flask(__name__)
+
+TOKEN = os.environ["WHATSAPP_TOKEN"]
+PHONE_ID = os.environ["PHONE_NUMBER_ID"]
+VERIFY_TOKEN = os.environ["VERIFY_TOKEN"]
+
+API = "https://graph.facebook.com/v21.0"
+HEADERS = {"Authorization": "Bearer " + TOKEN}
+
+MENU = (
+    "नमस्ते! मैं आपकी मदद कर सकता हूँ:\n"
+    "1. इमेज को PDF बनाने के लिए, बस इमेज भेजिए।\n"
+    "2. अनुवाद के लिए लिखिए: translate hi: आपका टेक्स्ट\n"
+    "(hi=हिंदी, en=अंग्रेज़ी, ta=तमिल, bn=बंगाली, mr=मराठी)"
+)
+
+
+def send_text(to, text):
+    requests.post(
+        API + "/" + PHONE_ID + "/messages",
+        headers=HEADERS,
+        json={
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "text",
+            "text": {"body": text},
+        },
+    )
+
+
+def download_media(media_id):
+    info = requests.get(API + "/" + media_id, headers=HEADERS).json()
+    return requests.get(info["url"], headers=HEADERS).content
+
+
+def upload_pdf(pdf_bytes):
+    r = requests.post(
+        API + "/" + PHONE_ID + "/media",
+        headers=HEADERS,
+        data={"messaging_product": "whatsapp", "type": "application/pdf"},
+        files={"file": ("converted.pdf", pdf_bytes, "application/pdf")},
+    )
+    return r.json()["id"]
+
+
+def send_pdf(to, media_id):
+    requests.post(
+        API + "/" + PHONE_ID + "/messages",
+        headers=HEADERS,
+        json={
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "document",
+            "document": {"id": media_id, "filename": "converted.pdf"},
+        },
+    )
+
+
+def image_to_pdf(image_bytes):
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    return img2pdf.convert(buf.getvalue())
+
+
+def handle_translate(text):
+    # format: translate hi: Hello
+    try:
+        head, body = text.split(":", 1)
+        lang = head.lower().replace("translate", "").strip()
+        return GoogleTranslator(source="auto", target=lang).translate(body.strip())
+    except Exception:
+        return "अनुवाद नहीं हो पाया। ऐसे लिखिए: translate hi: Hello"
+
+
+@app.route("/webhook", methods=["GET"])
+def verify():
+    if request.args.get("hub.verify_token") == VERIFY_TOKEN:
+        return request.args.get("hub.challenge"), 200
+    return "गलत टोकन", 403
+
+
+@app.route("/webhook", methods=["POST"])
+def webhook():
+    data = request.get_json()
+    try:
+        value = data["entry"][0]["changes"][0]["value"]
+        if "messages" not in value:
+            return "ok", 200
+        msg = value["messages"][0]
+        sender = msg["from"]
+
+        if msg["type"] == "image":
+            send_text(sender, "आपकी इमेज को PDF बना रहा हूँ, एक पल रुकिए...")
+            img_bytes = download_media(msg["image"]["id"])
+            pdf_bytes = image_to_pdf(img_bytes)
+            send_pdf(sender, upload_pdf(pdf_bytes))
+
+        elif msg["type"] == "text":
+            body = msg["text"]["body"]
+            if body.lower().startswith("translate"):
+                send_text(sender, handle_translate(body))
+            else:
+                send_text(sender, MENU)
+        else:
+            send_text(sender, MENU)
+    except Exception as e:
+        print("त्रुटि:", e)
+    return "ok", 200
+
+
+if __name__ == "__main__":
+    app.run(port=5000)
